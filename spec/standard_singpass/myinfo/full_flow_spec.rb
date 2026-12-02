@@ -88,7 +88,7 @@ RSpec.describe "StandardSingpass::Myinfo full flow", type: :integration do
     Rails.cache.clear
   end
 
-  it "walks PAR → token exchange → userinfo → decrypt → validate → parse" do
+  it "walks PAR → callback issuer check → token exchange → userinfo → decrypt → validate → parse" do
     # --- Step 1: PAR ---
     par_response_body = { request_uri: "urn:ietf:params:oauth:request_uri:abc", expires_in: 60 }.to_json
     stub_request(:post, par_url).to_return(
@@ -110,7 +110,17 @@ RSpec.describe "StandardSingpass::Myinfo full flow", type: :integration do
     authorize_redirect = client.build_authorize_redirect(request_uri: par[:request_uri])
     expect(authorize_redirect).to include(authorize_url, "request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Aabc")
 
-    # --- Step 2: token + userinfo ---
+    # --- Step 2: callback ---
+    # Singpass redirects back with `code`, `state` and `iss` (RFC 9207). The
+    # host checks `iss` against the configured issuer before it hands the
+    # code to the token endpoint; a response from another authorization
+    # server stops here.
+    expect { client.validate_callback_issuer!(issuer, required: true) }.not_to raise_error
+    expect { client.validate_callback_issuer!("https://evil.example/fapi") }
+      .to raise_error(StandardSingpass::Myinfo::AuthenticationError, /iss does not match/)
+    expect(WebMock).not_to have_requested(:post, token_url)
+
+    # --- Step 3: token + userinfo ---
     # Build the encrypted id_token: a JWS signed by Singpass, then JWE-
     # encrypted to our enc key (FAPI 2.0 mandates this 5-segment shape).
     id_token_payload = {
@@ -166,7 +176,7 @@ RSpec.describe "StandardSingpass::Myinfo full flow", type: :integration do
     expect(result[:id_token_acr]).to eq("urn:singpass:authentication:loa:3")
     expect(result[:person_data]).to include("person_info")
 
-    # --- Step 3: parse ---
+    # --- Step 4: parse ---
     parsed = StandardSingpass::Myinfo::PersonDataParser.call(result[:person_data])
 
     expect(parsed).to include(
